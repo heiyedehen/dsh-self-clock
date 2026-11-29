@@ -1,6 +1,6 @@
 {
   "name": "dsh-self-clock",
-  "version": "0.3.17",
+  "version": "0.3.19",
   "private": false,
   "author": "鹿野 <luye@dsh.local>",
   "license": "MIT",
@@ -9,7 +9,7 @@
     "url": "https://github.com/heiyedehen/dsh-self-clock.git"
   },
   "homepage": "https://github.com/heiyedehen/dsh-self-clock",
-  "description": "鱼的心跳：模型自己设的闹钟——到点在同一段会话里注一条 notice；带总开关/频次/时段/每日上限/临时静音，还会先看你这会儿在不在说话。",
+  "description": "鱼的心跳：模型自己设的闹钟——到点在同一段会话里注一条 notice；带总开关/频次/时段/每日上限/临时静音，还会先看你这会儿在不在说话；带心跳日志（可查为什么没响）。",
   "type": "module",
   "main": "index.js",
   "exports": {

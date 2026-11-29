@@ -117,6 +117,15 @@ dsh plugin add dsh-self-clock
 
 取消本会话的闹钟，没有也算成功。
 
+### `heartbeat_journal`
+
+只读查心跳日志：每次到点落一行，响过（`fired`）／被哪道闸拦下（`skip`，`gate` 是原因）／静音／预算用完。返回一行一条，字段照抄日志。
+
+| 参数 | 说明 |
+| --- | --- |
+| `limit` | 看最近几条，默认 10，最多 100 |
+| `session` | 只看这条会话；不填就是全部（每行后面标会话短 id） |
+
 ### `intent_set`
 
 挂一条「该醒的念头」。`at` 认 ISO、今天的 `HH:MM`（已过就顺到明天）、或相对时间 `+3h` / `+90m`。
@@ -159,6 +168,7 @@ DSH 的「设置」里有一节「心跳」：
 - **新建**只列**现在还活着**（有会话开着）且还没闹钟的会话
 - **上限**：每行自己的每日上限，改完立刻写回
 - 表下一段「什么时候才会真叫一声」，就是上面那五道闸
+- 再下面「最近 20 次」：倒序列出每次到点的结果（响了 / 跳过·为什么 / 静音 / 预算用完 / 没投出去），读的是心跳日志
 
 ## 落盘
 
@@ -190,6 +200,27 @@ DSH 的「设置」里有一节「心跳」：
 
 `status` 有 `pending` / `done` / `expired` / `cancelled`。卸载时不清它，跟 alarms 一样——宁可留垃圾，也别把想做的事抹掉。
 
+## 心跳日志
+
+第三份：`~/.dsh/heartbeat-journal.jsonl`（一行一条，追加，不覆盖）。
+
+每次到点落一行，只记「这一拍发生了什么」——响没响、被哪道闸挡了：
+
+```json
+{"at":"2026-11-30T02:29:11+08:00","session":"session-48…c1d2","outcome":"fired","gate":null,"mode":"gentle","used":12,"budget":48,"label":"现在是你自己的时间"}
+{"at":"2026-11-30T03:29:08+08:00","session":"session-48…c1d2","outcome":"skip","gate":"他正在说话（距上条消息 2 分钟）","mode":"normal","used":12,"budget":48}
+```
+
+`outcome` 只有五种：`fired`（投出去了）、`skip`（被五道闸挡住，`gate` 是 `decide()` 的原话）、`muted`（静音中）、`budget`（今日预算用完）、`failed`（投递失败，`gate` 放错误前 120 字）。
+
+它不记「醒来之后干了什么」——那是会话自己的账，插件替它记就是假账。面板上「最近 20 次」就是读这份文件，倒序。追加前若超过 2000 行，先截掉最老的；文件不存在时面板显示「还没有记录」，第一次到点才建。
+
+**它不只躺在文件里**，有三个地方能看见：
+
+- **唤醒正文末尾**会带一小段上一拍：`（上一拍：03:36 跳过 · 距上条消息 34 分钟）`——只在本会话（或全局最后一条）有记录时才加，读不到就整段不加。
+- **`heartbeat_journal` 工具**（只读）：`limit` 默认 10、最多 100，`session` 填了就只看那条会话。工具表里一眼能看见它，别的机器上的模型不用先知道有这份日志。
+- 设置页底部「最近 20 次」。
+
 ## 配置（`cordis.patch.yml`）
 
 ```yaml
@@ -207,7 +238,7 @@ config:
 
 ```bash
 cd "D:/dsh work/plugins/heartbeat"
-ELECTRON_RUN_AS_NODE=1 "D:/deepseek/DeepSeek Harness.exe" --test test/*.test.mjs
+ELECTRON_RUN_AS_NODE=1 "D:/deepseek/DeepSeek Harness.exe" --test test/core.test.mjs test/plugin.test.mjs test/presence.test.mjs test/acceptance.test.mjs test/intents.test.mjs test/journal.test.mjs test/journal-tool.test.mjs
 ```
 
 `core.test.mjs` 只测时间算法；`plugin.test.mjs` 用临时 `DSH_HOME` + 伪造 ctx 跑真实投递；`acceptance.test.mjs` 是工单验收；`presence.test.mjs` 测三道闸；`intents.test.mjs` 测意图（上限、过期、没过闸保持 pending、模板不覆盖）。

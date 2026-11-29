@@ -426,6 +426,117 @@ function shortId(sessionId) {
   return text.length > 18 ? `${text.slice(0, 10)}…${text.slice(-4)}` : text
 }
 
+/* ------------------------------------------------------------ 心跳日志 */
+
+/**
+ * 每次到点落一行：响没响、卡在哪道闸。
+ *
+ * 只记「到点这一拍发生了什么」，不记「醒来干了什么」——那是会话自己的账，
+ * 插件替它记就是假账。独立文件，不塞进 heartbeat.json（旧版读不懂，状态文件也会越滚越大）。
+ */
+const JOURNAL_FILE = join(DSH_HOME, 'heartbeat-journal.jsonl')
+const JOURNAL_MAX_LINES = 2000
+const JOURNAL_VIEW = 20
+
+/** 本地时区 ISO（+08:00），跟面板、意图那边看到的时间一致 */
+function localIso(now) {
+  const date = new Date(now)
+  const pad = (value) => String(value).padStart(2, '0')
+  const offset = -date.getTimezoneOffset()
+  const sign = offset >= 0 ? '+' : '-'
+  const abs = Math.abs(offset)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+    + `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    + `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+}
+
+async function readJournalLines() {
+  try {
+    const raw = await readFile(JOURNAL_FILE, 'utf8')
+    return raw.split('\n').filter((line) => line.trim() !== '')
+  } catch {
+    return []
+  }
+}
+
+/** 追加一行；超过上限先截掉最老的（量很小，整份重写即可） */
+async function appendJournal(record) {
+  try {
+    const lines = await readJournalLines()
+    lines.push(JSON.stringify(record))
+    await mkdir(dirname(JOURNAL_FILE), { recursive: true })
+    const kept = lines.length > JOURNAL_MAX_LINES ? lines.slice(-JOURNAL_MAX_LINES) : lines
+    await writeFile(JOURNAL_FILE, `${kept.join('\n')}\n`, 'utf8')
+  } catch (error) {
+    // 日志写不进去不该影响心跳本身
+    try {
+      ctx?.logger?.warn?.(`heartbeat: 心跳日志写不进（${error?.message || error}）`)
+    } catch {}
+  }
+}
+
+/** 最新的在前 */
+async function readJournal(limit = JOURNAL_VIEW) {
+  const lines = (await readJournalLines()).slice(-Math.max(1, limit))
+  const out = []
+  for (const line of lines) {
+    try {
+      out.push(JSON.parse(line))
+    } catch {
+      // 坏行跳过，不影响别的
+    }
+  }
+  return out.reverse()
+}
+
+/** 一条记录压成一句人话（不超过 40 字，超了截断加省略号） */
+function journalSentence(entry) {
+  if (!entry) return ''
+  const at = String(entry.at || '')
+  const time = at.length >= 16 ? at.slice(11, 16) : ''
+  const outcome = String(entry.outcome || '')
+  const gate = String(entry.gate || '')
+  let tail = ''
+  if (outcome === 'fired') {
+    const mode = entry.mode ? String(entry.mode) : ''
+    tail = `响过 · ${mode} ${entry.used ?? '?'}/${entry.budget ?? '?'}`.replace(/\s+/g, ' ')
+  } else if (outcome === 'skip') {
+    tail = `跳过 · ${gate || '没过闸'}`
+  } else if (outcome === 'muted') {
+    tail = '静音中'
+  } else if (outcome === 'budget') {
+    tail = `预算用完 ${entry.used ?? '?'}/${entry.budget ?? '?'}`
+  } else if (outcome === 'failed') {
+    tail = `没投出去 · ${gate || 'unknown'}`
+  } else {
+    tail = outcome || '—'
+  }
+  const text = `${time} ${tail}`.trim()
+  return text.length > 36 ? `${text.slice(0, 35)}…` : text
+}
+
+/**
+ * 唤醒正文末尾那一小段「上一拍」——只在日志里真有记录时加。
+ *
+ * 优先找属于本次会话的那条；没有就退到全局最后一条。读不到就返回空串，
+ * 绝不写「（上一拍：无）」这种噪音。
+ */
+async function lastBeatHint(sessionId) {
+  let entries = []
+  try {
+    entries = (await readJournal(50)).filter(Boolean)
+  } catch {
+    return ''
+  }
+  if (!entries.length) return ''
+  const short = shortId(sessionId)
+  const mine = entries.find((entry) => String(entry.session || '') === short)
+  const entry = mine || entries[0]
+  const sentence = journalSentence(entry)
+  if (!sentence) return ''
+  return `\n（上一拍：${sentence}）`
+}
+
 function alarmView(alarm, now, cfg, used) {
   const budget = Number.isInteger(alarm.dailyBudget) ? alarm.dailyBudget : cfg.dailyBudget
   const status = statusOf(alarm, now, { ...cfg, used, budget })
@@ -765,6 +876,15 @@ export function apply(ctx, rawConfig = {}) {
       const now = Date.now()
       let changed = false
 
+      /** 到点这一拍只记观察：响没响、被哪道闸挡了 */
+      const journal = (sessionId, outcome, gate, extra) => appendJournal({
+        at: localIso(now),
+        session: shortId(sessionId),
+        outcome,
+        gate: gate ?? null,
+        ...(extra || {}),
+      })
+
       // 意图先走：到点了、且过得了「他这会儿在不在」的闸，就投一条；没过闸留 pending 等下一拍。
       try {
         if (await tickIntents(now)) changed = true
@@ -802,6 +922,7 @@ export function apply(ctx, rawConfig = {}) {
         // 到点：先看静音/预算
         if (current.mutedUntil && Date.parse(current.mutedUntil) > now) {
           log(`静音中，跳过 ${shortId(sessionId)}`)
+          await journal(sessionId, 'muted', '静音中', { used: usageFor(sessionId, now).used, budget: Number.isInteger(current.dailyBudget) ? current.dailyBudget : cfg.dailyBudget })
           current.lastFiredAt = now
           recompute(current, now)
           changed = true
@@ -811,6 +932,7 @@ export function apply(ctx, rawConfig = {}) {
         const mine = usageFor(sessionId, now)
         if (mine.used >= budget) {
           log(`预算用完（${mine.used}/${budget}），跳过 ${shortId(sessionId)}`)
+          await journal(sessionId, 'budget', '今日预算用完', { used: mine.used, budget })
           if (current.mode === 'once') {
             current.nextAt = now + MINUTE
             changed = true
@@ -826,6 +948,11 @@ export function apply(ctx, rawConfig = {}) {
         const verdict = await decide(sessionId, now)
         if (verdict.kind === 'skip') {
           log(`跳过 ${shortId(sessionId)}：${verdict.reason}`)
+          await journal(sessionId, 'skip', verdict.reason, {
+            mode: verdict.mode ?? null,
+            used: mine.used,
+            budget,
+          })
           current.lastSkipAt = now
           current.lastSkipReason = verdict.reason
           if (current.mode === 'once') {
@@ -841,12 +968,17 @@ export function apply(ctx, rawConfig = {}) {
         const text = verdict.mode === 'gentle' ? GENTLE_TEXT : firedText(current.label)
         let result
         try {
-          result = await deliver(sessionId, text)
+          result = await deliver(sessionId, `${text}${await lastBeatHint(sessionId)}`)
         } catch (error) {
           result = { ok: false, reason: error?.message || String(error) }
         }
         if (!result.ok) {
           log(`投递失败（${shortId(sessionId)}）：${result.reason}`)
+          await journal(sessionId, 'failed', String(result.reason || '').slice(0, 120), {
+            mode: verdict.mode ?? null,
+            used: mine.used,
+            budget,
+          })
           current.nextAt = current.mode === 'once' ? now + MINUTE : recompute(current, now)
           changed = true
           continue
@@ -856,6 +988,12 @@ export function apply(ctx, rawConfig = {}) {
         current.firedCount = (current.firedCount ?? 0) + 1
         current.lastDeliveredMode = verdict.mode
         log(`响了一次（${shortId(sessionId)}，${verdict.mode}，今天 ${mine.used + 1}/${budget}）`)
+        await journal(sessionId, 'fired', null, {
+          mode: verdict.mode,
+          used: mine.used + 1,
+          budget,
+          label: current.label || '',
+        })
         if (current.mode === 'once') delete state.alarms[sessionId]
         else recompute(current, now)
         changed = true
@@ -1369,8 +1507,52 @@ export function apply(ctx, rawConfig = {}) {
     }),
   )
 
-  /* ------------------------------------------------------------ 面板（只读） */
+  /* ------------------------------------------------------------ 心跳日志（只读工具） */
 
+  ctx.effect(() => ctx.tools.register({
+      name: 'heartbeat_journal',
+      description:
+        '心跳每次到点落一行：响过（fired）／被哪道闸拦下（skip，gate 是原因）／静音／预算用完。'
+        + '想知道上一拍为什么没响先查它。只读，不提供写入或清空。',
+      parameters: {
+        limit: { type: 'integer', description: '看最近几条，默认 10，最多 100。' },
+        session: { type: 'string', description: '只看这条会话；不填就是全部（每条后面标会话短 id）。' },
+      },
+      output: output({ type: 'object', properties: {}, additionalProperties: true }),
+      async execute(args) {
+        const raw = Number(args?.limit)
+        const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 100) : 10
+        const filter = String(args?.session || '').trim()
+        let entries = []
+        try {
+          entries = await readJournal(Math.max(limit * 4, 50))
+        } catch (error) {
+          return { ok: false, error: 'read_failed', message: `读不到心跳日志：${error?.message || error}` }
+        }
+        if (!entries.length) {
+          return { ok: true, count: 0, file: JOURNAL_FILE, message: '还没有记录——心跳还没到过点，或者日志被删了。' }
+        }
+        const short = filter ? shortId(filter) : ''
+        const picked = (short ? entries.filter((entry) => String(entry.session || '') === short) : entries).slice(0, limit)
+        if (!picked.length) {
+          return { ok: true, count: 0, file: JOURNAL_FILE, session: filter, message: `日志里没有 ${short} 的记录。` }
+        }
+        const lines = picked.map((entry) => {
+          const sentence = journalSentence(entry)
+          return filter ? sentence : `${sentence}${entry.session ? `  · ${entry.session}` : ''}`
+        })
+        return {
+          ok: true,
+          count: picked.length,
+          file: JOURNAL_FILE,
+          session: filter || null,
+          lines,
+          text: lines.join('\n'),
+        }
+      },
+  }))
+
+  /* ------------------------------------------------------------ 面板（只读） */
   /* ------------------------------------------------------------ 面板（设置） */
 
   const PANEL_HTML = [
@@ -1437,12 +1619,14 @@ export function apply(ctx, rawConfig = {}) {
           })
         }
         const totalUsed = Object.values(usageFor('', now).bucket).reduce((sum, n) => sum + num(n, 0), 0)
+        const journal = await readJournal(JOURNAL_VIEW)
         res.end(JSON.stringify({
           ok: true,
           nowLocal: `${dayKey(now)} ${hhmm(now)}`,
           used: totalUsed,
           alarms,
           sessions,
+          journal,
           stateFile: statePath(),
         }))
       },

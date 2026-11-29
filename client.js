@@ -130,6 +130,37 @@ window.__ModuleLoader__.load({
       const nowLocal = (data && data.nowLocal) || '—'
       const used = data ? Number(data.used || 0) : 0
 
+      // 心跳日志：只记「到点这一拍发生了什么」——响没响、卡在哪道闸
+      const journalRows = (data && Array.isArray(data.journal)) ? data.journal : []
+      const journalLine = (entry) => {
+        const at = String((entry && entry.at) || '')
+        const time = at.length >= 16 ? at.slice(11, 16) : '—'
+        const outcome = String((entry && entry.outcome) || '')
+        const gate = entry && entry.gate ? String(entry.gate) : ''
+        const mode = entry && entry.mode ? String(entry.mode) : ''
+        const counts = (entry && entry.used !== undefined && entry.budget !== undefined)
+          ? '（' + entry.used + '/' + entry.budget + '）'
+          : ''
+        let text = ''
+        if (outcome === 'fired') text = '响了' + (mode ? '（' + mode + '，' + (entry.used ?? '?') + '/' + (entry.budget ?? '?') + '）' : counts)
+        else if (outcome === 'skip') text = '跳过 · ' + (gate || '没过闸')
+        else if (outcome === 'muted') text = '静音中 · 跳过' + counts
+        else if (outcome === 'budget') text = '预算用完' + counts
+        else if (outcome === 'failed') text = '没投出去 · ' + (gate || 'unknown')
+        else text = outcome || '—'
+        return h('div', { key: time + text + (entry && entry.session ? entry.session : ''), style: { ...S.dim, lineHeight: 1.8, fontVariantNumeric: 'tabular-nums' } },
+          h('span', { style: { display: 'inline-block', width: 52, opacity: 0.7 } }, time),
+          h('span', null, text),
+          entry && entry.session ? h('span', { style: { opacity: 0.5 } }, '  · ' + String(entry.session)) : null,
+        )
+      }
+      const journalCard = h('div', { style: S.card },
+        h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '最近 20 次'),
+        journalRows.length
+          ? journalRows.map(journalLine)
+          : h('div', { style: S.dim }, '还没有记录'),
+      )
+
       const summary = h('div', { style: S.head },
         h('div', { style: S.title }, '现在 ' + String(nowLocal).slice(11)),
         h('div', { style: S.dim }, '今天已响 ' + used + ' 次' + (alarms.length ? '｜' + alarms.length + ' 个闹钟' : '')),
@@ -198,6 +229,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '还没有闹钟'),
             h('div', { style: S.dim }, '点右上角「新建」挑一条会话——这里只列现在还活着的（有会话开着）那条；也可以在会话里让我设一个（比如「三十分钟后提醒我」）。'),
           ),
+          journalCard,
         )
       }
 
@@ -302,21 +334,22 @@ window.__ModuleLoader__.load({
             ),
             h('tbody', null, rows),
           ),
-          h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid ' + C.line } },
-            h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '什么时候才会真叫一声'),
-            h('div', { style: S.dim }, '上面这些开关只管「能不能响」；真到点的时候还有五道闸，任何一条不过就安静跳过：'),
-            h('ul', { style: { ...S.dim, margin: '6px 0 0', paddingLeft: 18, lineHeight: 1.7 } },
-              h('li', null, '你上一条消息至少过去 5 分钟——刚说完话不打断'),
-              h('li', null, '上一条你已经回过了，我没有在等你'),
-              h('li', null, '我上一条回复也过去 2 分钟了'),
-              h('li', null, '这条会话 10 分钟内没被叫过——只有半页的书房时间会避让心跳，心跳自己不避让'),
-              h('li', null, '在时段内、今日预算没用完、没有临时静音'),
-            ),
-            h('div', { style: { ...S.dim, marginTop: 6 } },
-              '安静 5–20 分钟：只说「到点了」；超过 20 分钟：连你留言的那句话一起说。'),
-            h('div', { style: { ...S.dim, marginTop: 4 } },
-              '上面五道闸靠读会话日志判断；万一读不到（日志没落盘、换了目录、文件坏了），五道闸一起失效，照时段和预算响——宁可白叫一次，也不漏。'),
+        ),
+        journalCard,
+        h('div', { style: S.card },
+          h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '什么时候才会真叫一声'),
+          h('div', { style: S.dim }, '上面这些开关只管「能不能响」；真到点的时候还有五道闸，任何一条不过就安静跳过：'),
+          h('ul', { style: { ...S.dim, margin: '6px 0 0', paddingLeft: 18, lineHeight: 1.7 } },
+            h('li', null, '你上一条消息至少过去 5 分钟——刚说完话不打断'),
+            h('li', null, '上一条你已经回过了，我没有在等你'),
+            h('li', null, '我上一条回复也过去 2 分钟了'),
+            h('li', null, '这条会话 10 分钟内没被叫过——只有半页的书房时间会避让心跳，心跳自己不避让'),
+            h('li', null, '在时段内、今日预算没用完、没有临时静音'),
           ),
+          h('div', { style: { ...S.dim, marginTop: 6 } },
+            '安静 5–20 分钟：只说「到点了」；超过 20 分钟：连你留言的那句话一起说。'),
+          h('div', { style: { ...S.dim, marginTop: 4 } },
+            '上面五道闸靠读会话日志判断；万一读不到（日志没落盘、换了目录、文件坏了），五道闸一起失效，照时段和预算响——宁可白叫一次，也不漏。'),
         ),
         h('div', { style: { ...S.dim, marginTop: 2 } }, mine ? '「本会话」那条排最前并高亮。改完立刻写回，宿主那边是同一份状态。' : '下次要响的那条高亮。改完立刻写回，宿主那边是同一份状态。'),
       )
