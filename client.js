@@ -46,9 +46,10 @@ window.__ModuleLoader__.load({
     // 借一个 scope:session 的槽位把它记下来（见下面 apply 里的 session-probe）
     let lastSessionId = ''
 
+    // 跟 index.js 的 shortId 一模一样：journal 里存的是那个形态，比之前得先按同一套规则压
     function shortId(id) {
       const s = String(id || '')
-      return s.length > 16 ? s.slice(0, 8) + '…' + s.slice(-4) : s
+      return s.length > 18 ? s.slice(0, 10) + '…' + s.slice(-4) : s
     }
 
     function nameOf(a) {
@@ -79,6 +80,8 @@ window.__ModuleLoader__.load({
       const [newFreq, setNewFreq] = useState(30)
       const [newBudget, setNewBudget] = useState(48)
   const [pendingDel, setPendingDel] = useState('')
+      // 单条闹钟的日志：存正在看的那条会话 id（'' = 没开）
+      const [rowLog, setRowLog] = useState('')
 
       const load = useCallback(async () => {
         try {
@@ -154,12 +157,26 @@ window.__ModuleLoader__.load({
           entry && entry.session ? h('span', { style: { opacity: 0.5 } }, '  · ' + String(entry.session)) : null,
         )
       }
-      const journalCard = h('div', { style: S.card },
-        h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '最近 20 次'),
-        journalRows.length
-          ? journalRows.map(journalLine)
-          : h('div', { style: S.dim }, '还没有记录'),
-      )
+      // 单条闹钟的日志：journal 里的 session 存的是短 id，跟面板上的全 id 比之前先按同一套规则压一遍
+      const logOf = (sessionId) => journalRows
+        .filter((entry) => entry && (String(entry.session) === sessionId || String(entry.session) === shortId(sessionId)))
+        .slice(0, 20)
+      const rowLogCard = (() => {
+        if (!rowLog) return null
+        const target = alarms.filter((a) => a.sessionId === rowLog)[0]
+        const name = target ? (target.title || ('会话 ' + shortId(target.sessionId))) : ('会话 ' + shortId(rowLog))
+        const list = logOf(rowLog)
+        return h('div', { style: S.card },
+          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10 } },
+            h('span', { style: { fontWeight: 600 } }, '日志 · ' + name),
+            h('span', { style: { ...S.dim, flex: 1 } }, list.length ? '最近 ' + list.length + ' 条' : ''),
+            h('button', { style: { ...S.btn, padding: '2px 6px', fontSize: 11 }, onClick: () => setRowLog('') }, '收起'),
+          ),
+          list.length
+            ? h('div', { style: { marginTop: 6 } }, list.map(journalLine))
+            : h('div', { style: { ...S.dim, marginTop: 6 } }, '还没有记录'),
+        )
+      })()
 
       const summary = h('div', { style: S.head },
         h('div', { style: S.title }, '现在 ' + String(nowLocal).slice(11)),
@@ -229,7 +246,6 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '还没有闹钟'),
             h('div', { style: S.dim }, '点右上角「新建」挑一条会话——这里只列现在还活着的（有会话开着）那条；也可以在会话里让我设一个（比如「三十分钟后提醒我」）。'),
           ),
-          journalCard,
         )
       }
 
@@ -296,6 +312,15 @@ window.__ModuleLoader__.load({
           ),
           h('td', { style: S.td },
             h('button', {
+              style: rowLog === a.sessionId
+                ? { ...S.btn, padding: '2px 4px', fontSize: 11, borderColor: C.accent, color: C.accent }
+                : { ...S.btn, padding: '2px 4px', fontSize: 11 },
+              title: '只看这条会话的日志',
+              onClick: () => setRowLog((cur) => (cur === a.sessionId ? '' : a.sessionId)),
+            }, '日志'),
+          ),
+          h('td', { style: S.td },
+            h('button', {
               style: pendingDel === a.sessionId
                 ? { ...S.btn, padding: '2px 6px', background: C.dangerBg || '#fde8e8', borderColor: C.dangerBg || '#f4c2c2', color: '#b42318' }
                 : { ...S.btn, padding: '2px 6px' },
@@ -323,19 +348,20 @@ window.__ModuleLoader__.load({
           h('table', { style: S.table },
             h('thead', null,
               h('tr', null,
-                h('th', { style: { ...S.th, width: '30%' } }, '会话'),
-                h('th', { style: { ...S.th, width: '17%' } }, '状态'),
+                h('th', { style: { ...S.th, width: '26%' } }, '会话'),
+                h('th', { style: { ...S.th, width: '14%' } }, '状态'),
                 h('th', { style: { ...S.th, width: '8%' } }, '开关'),
-                h('th', { style: { ...S.th, width: '16%' } }, '频次'),
-                h('th', { style: { ...S.th, width: '10%' } }, '上限'),
-                h('th', { style: { ...S.th, width: '10%' } }, '静音'),
-                h('th', { style: { ...S.th, width: '9%' } }, '删'),
+                h('th', { style: { ...S.th, width: '14%' } }, '频次'),
+                h('th', { style: { ...S.th, width: '9%' } }, '上限'),
+                h('th', { style: { ...S.th, width: '9%' } }, '静音'),
+                h('th', { style: { ...S.th, width: '8%' } }, '日志'),
+                h('th', { style: { ...S.th, width: '8%' } }, '删'),
               ),
             ),
             h('tbody', null, rows),
           ),
         ),
-        journalCard,
+        rowLogCard,
         h('div', { style: S.card },
           h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '什么时候才会真叫一声'),
           h('div', { style: S.dim }, '上面这些开关只管「能不能响」；真到点的时候还有五道闸，任何一条不过就安静跳过：'),

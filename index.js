@@ -9,7 +9,7 @@
  *   agent.followup(createUserMessage({ content, source }))  →  ctx.sessions.flush(agent.session)
  * 会话没活着的用 ctx.sessionController.resolveAgent(sessionId) 复活。
  */
-import { readFile, writeFile, rename, mkdir, readdir, stat } from 'node:fs/promises'
+import { copyFile, readFile, writeFile, rename, mkdir, readdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -407,7 +407,19 @@ async function saveState(state) {
   const tmp = `${file}.${process.pid}.tmp`
   try {
     await mkdir(dirname(file), { recursive: true })
-    await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8')
+    const text = JSON.stringify(payload, null, 2)
+    // 内容没变就不落盘，也别把 .bak 往前挪一格（否则连着两次空写会把出事前的版本冲掉）
+    const previous = await readFile(file, 'utf8').catch(() => null)
+    if (previous === text) return
+    if (previous !== null) {
+      // 落盘前留一份上一版：2026-12-01 凌晨闹钟被空 state 盖成 {}，只有 .bak 能看出原来有什么。
+      try {
+        await copyFile(file, `${file}.bak`)
+      } catch {
+        // 复制失败不该挡住落盘
+      }
+    }
+    await writeFile(tmp, text, 'utf8')
     await rename(tmp, file)
   } catch (error) {
     // 目录被删、磁盘忙：写不进去不该把定时器带崩
@@ -604,6 +616,25 @@ export function apply(ctx, rawConfig = {}) {
     state = await loadState()
     loadedFromDisk = true
     const now = Date.now()
+    // 盘上闹钟是空的、但今天还记着响过：多半是某次重载拿空 state 盖掉了，留一行痕给 heartbeat_journal 看。
+    if (Object.keys(state.alarms).length === 0) {
+      const bucket = state.usage?.bySession && typeof state.usage.bySession === 'object' ? state.usage.bySession : {}
+      const todayUsed = state.usage?.date === dayKey(now)
+        ? Object.values(bucket).reduce((sum, value) => sum + num(value, 0), 0)
+        : 0
+      if (todayUsed > 0) {
+        await appendJournal({
+          at: localIso(now),
+          session: 'system',
+          outcome: 'skip',
+          gate: '盘上闹钟为空（可能被覆盖）',
+          mode: 'normal',
+          used: todayUsed,
+          budget: cfg.dailyBudget ?? 0,
+          label: '',
+        })
+      }
+    }
     let changed = false
     for (const [key, alarm] of Object.entries(state.alarms)) {
       const normalised = normaliseAlarm(alarm, cfg, now)
