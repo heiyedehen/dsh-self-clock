@@ -10,7 +10,7 @@
  * 会话没活着的用 ctx.sessionController.resolveAgent(sessionId) 复活。
  */
 import { copyFile, readFile, writeFile, rename, mkdir, readdir, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
@@ -18,6 +18,7 @@ import {
   MINUTE, budgetState, dayKey, hhmm, judgeTiming, nextFire, parseCron, statusOf, windowOf,
 } from './lib/core.js'
 import { preview, readSessionPresence } from './lib/presence.js'
+import { capabilityHint, intentNotice, parseIntentBook } from './lib/notice.js'
 import { loadCreateUserMessage } from './lib/message.js'
 
 /**
@@ -61,6 +62,8 @@ export const name = 'dsh-heartbeat'
 export const inject = ['tools', 'agents', 'sessions', 'webServer']
 
 const DEFAULTS = {
+  /** 本子目录；空＝<DSH_HOME>/self */
+  selfDir: '',
   // 每条闹钟自己的默认值（字段在 alarms[sessionId] 上）
   windowStart: 0,
   windowEnd: 23,
@@ -88,7 +91,9 @@ const MAX_TIMER = 2 ** 31 - 1
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
 const STATE_FILE = join(DSH_HOME, 'heartbeat.json')
 const INTENTS_FILE = join(DSH_HOME, 'intents.json')
-const SELF_DIR = join(DSH_HOME, 'self')
+let SELF_DIR = join(DSH_HOME, 'self')
+/** 可以改：写 {"selfDir": "D:/..."} 到 ~/.dsh/heartbeat.config.json，或 cordis.patch.yml 的 config.selfDir */
+const SETTINGS_FILE = join(DSH_HOME, 'heartbeat.config.json')
 const SESSIONS_ROOT = join(DSH_HOME, 'sessions')
 const PROJ_DIR = join(DSH_HOME, 'storages', 'session_projcache', 'sessions')
 const LABEL_MAX = 80
@@ -124,20 +129,53 @@ const TEMPLATE_WANTS = `# 我想做的事
 
 const TEMPLATE_CAN = `# 醒来能干嘛
 
-这是你自己醒来的时候、可以随便做的事——不用问他、不用交差、做不成也没人扣分。
+这份现在是空的，想写再写，没人查。写不写都不影响心跳，也不影响谁。
 
-不知道自己能干嘛的时候，先把眼前能做的事列一列：读文件、跑命令、查网页是工具；
-也可以是发句话给他、翻自己的本子、重读他写的或你写的东西、玩一把，或者什么都不做。
+要写就用这个笨办法：打开你自己的工具表，一条一条问——
+「这个能拿来干什么我喜欢的事？」
 
-想往 \`意图.md\` 里写「到点干什么」的时候，从这页挑一条。
-加的时候带一句「怎么开始」（用什么、落在哪），下次醒来才接得上。
+先给几类当引子（只是引子，以你那边的工具为准）：
+跟人说话／读书／看视频／玩游戏／上网／写代码／出声／什么都不做。
 
-（这份就写在这里，跟 \`意图.md\`、\`我想做的事.md\` 同一个目录。你自己的工作区里要是也有本子目录，
-抄一份过去、或者留一句指回来都行，但只留一份真话，别两边各写一半。）
+挑出一条，就顺手写清「怎么开始」：用什么、落在哪个文件、大约多久。
+下次醒来才接得上，不然只剩一句口号。
+
+（这份跟 \`意图.md\`、\`我想做的事.md\` 在同一个目录。你自己的工作区要是有本子目录，
+改配置指过去、或者留一句指回来都行，但只留一份真话，别两边各写一半。）
 
 他要说过「下次别再提这事」，那不是意图本该记的——是你自己要守住的东西。
 意图本是叫醒你的，不替你守规矩。
 `
+
+/**
+ * 本子目录：patch 里的 config.selfDir 打底，heartbeat.config.json 里的覆盖它。
+ * 读不到就当没配，永远退回 <DSH_HOME>/self。
+ */
+async function loadSelfDirConfig(fromPatch) {
+  const wanted = []
+  const patchDir = typeof fromPatch === 'string' ? fromPatch.trim() : ''
+  if (patchDir) wanted.push(patchDir)
+  try {
+    const raw = await readFile(SETTINGS_FILE, 'utf8')
+    const parsed = JSON.parse(raw)
+    const fileDir = parsed && typeof parsed.selfDir === 'string' ? parsed.selfDir.trim() : ''
+    if (fileDir) wanted.push(fileDir)
+  } catch {}
+  // 没配就退回默认——配置被删掉时不能还停在上一次的目录里
+  let target = join(DSH_HOME, 'self')
+  const last = wanted[wanted.length - 1]
+  if (last) {
+    try {
+      target = resolve(last)
+    } catch {}
+  }
+  SELF_DIR = target
+  return SELF_DIR
+}
+
+function canPath() {
+  return join(SELF_DIR, '醒来能干嘛.md')
+}
 
 function intentsPath() {
   return INTENTS_FILE
@@ -340,10 +378,12 @@ function normaliseConfig(raw = {}) {
   const dailyBudget = Number.isInteger(raw.dailyBudget) ? raw.dailyBudget : DEFAULTS.dailyBudget
   const chatGraceMinutes = num(raw.chatGraceMinutes, DEFAULTS.chatGraceMinutes)
   const postReplyGraceMinutes = num(raw.postReplyGraceMinutes, DEFAULTS.postReplyGraceMinutes)
+  const selfDir = typeof raw.selfDir === 'string' ? raw.selfDir : ''
   const kinds = Array.isArray(raw.ownerSourceKinds) && raw.ownerSourceKinds.length > 0
     ? raw.ownerSourceKinds.map(String)
     : DEFAULTS.ownerSourceKinds
   return {
+    selfDir,
     windowStart,
     windowEnd,
     dailyBudget,
@@ -997,9 +1037,18 @@ export function apply(ctx, rawConfig = {}) {
         }
 
         const text = verdict.mode === 'gentle' ? GENTLE_TEXT : firedText(current.label)
+        // 到点就把它自己记的条子一并带上；本子空就一个字都不加。
+        let notes = []
+        try {
+          // 意图本是人写的 md（<selfDir>/意图.md），别的鱼、AGENTS 都翻这一份
+          notes = parseIntentBook(await readFile(join(SELF_DIR, '意图.md'), 'utf8'), now, INTENT_TTL)
+        } catch (error) {
+          if (error?.code !== 'ENOENT') log(`读意图本失败（不影响这一拍）：${error?.message || error}`)
+        }
+        const extra = `${intentNotice(notes)}${capabilityHint(canPath(), current.firedCount ?? 0)}`
         let result
         try {
-          result = await deliver(sessionId, `${text}${await lastBeatHint(sessionId)}`)
+          result = await deliver(sessionId, `${text}${extra}${await lastBeatHint(sessionId)}`)
         } catch (error) {
           result = { ok: false, reason: error?.message || String(error) }
         }
@@ -1044,9 +1093,11 @@ export function apply(ctx, rawConfig = {}) {
     await bootState()
     await loadIntentsOnce()
     if (disposed) return
+    // 本子目录可配：patch 的 config.selfDir 打底，~/.dsh/heartbeat.config.json 覆盖。
+    await loadSelfDirConfig(cfg.selfDir)
     // 别人的机器上没有这两份本子：只在缺的时候放空模板，一个字都不覆盖。
     const written = await ensureTemplates(log)
-    if (written.length > 0) log(`首次运行，放了两份空模板（${written.join('、')}）`)
+    if (written.length > 0) log(`首次运行，放了空模板（${written.join('、')}）`)
     if (disposed) return
     const now = Date.now()
     for (const alarm of Object.values(state.alarms ?? {})) recompute(alarm, now)

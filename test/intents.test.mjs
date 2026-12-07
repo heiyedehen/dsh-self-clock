@@ -294,7 +294,7 @@ test('首次运行放三份空模板；已存在的一个字不改', async () =>
   assert.equal(existsSync(canFile), true)
   assert.match(readFileSync(intentsFile, 'utf8'), /最多 5 条/)
   assert.doesNotMatch(readFileSync(intentsFile, 'utf8'), /^\s*-\s*\S+\s*\|/m)
-  assert.match(readFileSync(canFile, 'utf8'), /随便做的事/)
+  assert.match(readFileSync(canFile, 'utf8'), /这份现在是空的/)
   assert.match(readFileSync(canFile, 'utf8'), /什么都不做/)
   assert.doesNotMatch(readFileSync(canFile, 'utf8'), /^\s*-\s*\S+\s*$/m)
 
