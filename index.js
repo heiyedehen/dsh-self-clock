@@ -920,6 +920,17 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  /**
+   * 这一拍处理完（响过、跳过、没投出去）后，把 lastFiredAt / nextAt 挪到下一格。
+   * 以「本拍的格子」为基准而不是 now：tick 允许提前 1 秒触发（见 now + 1_000 的容差），
+   * 如果 now 落在格子前，按 now 算出的 from 还是同一格 → nextAt 不变 → 同一格连响两次。
+   */
+  function advanceAfterBeat(alarm, now) {
+    const slot = Number.isFinite(Number(alarm.nextAt)) ? Math.max(now, Number(alarm.nextAt)) : now
+    alarm.lastFiredAt = slot
+    return recompute(alarm, slot)
+  }
+
   function scheduleTick() {
     clearTimer()
     if (disposed) return
@@ -994,8 +1005,7 @@ export function apply(ctx, rawConfig = {}) {
         if (current.mutedUntil && Date.parse(current.mutedUntil) > now) {
           log(`静音中，跳过 ${shortId(sessionId)}`)
           await journal(sessionId, 'muted', '静音中', { used: usageFor(sessionId, now).used, budget: Number.isInteger(current.dailyBudget) ? current.dailyBudget : cfg.dailyBudget })
-          current.lastFiredAt = now
-          recompute(current, now)
+          advanceAfterBeat(current, now)
           changed = true
           continue
         }
@@ -1008,8 +1018,7 @@ export function apply(ctx, rawConfig = {}) {
             current.nextAt = now + MINUTE
             changed = true
           } else {
-            current.lastFiredAt = now
-            recompute(current, now)
+            advanceAfterBeat(current, now)
             changed = true
           }
           continue
@@ -1029,8 +1038,7 @@ export function apply(ctx, rawConfig = {}) {
           if (current.mode === 'once') {
             current.nextAt = now + MINUTE
           } else {
-            current.lastFiredAt = now
-            recompute(current, now)
+            advanceAfterBeat(current, now)
           }
           changed = true
           continue
@@ -1059,12 +1067,12 @@ export function apply(ctx, rawConfig = {}) {
             used: mine.used,
             budget,
           })
-          current.nextAt = current.mode === 'once' ? now + MINUTE : recompute(current, now)
+          current.nextAt = current.mode === 'once' ? now + MINUTE : advanceAfterBeat(current, now)
           changed = true
           continue
         }
         state.usage = { date: mine.day, bySession: { ...mine.bucket, [sessionId]: mine.used + 1 } }
-        current.lastFiredAt = now
+        current.lastFiredAt = Number.isFinite(Number(current.nextAt)) ? Math.max(now, Number(current.nextAt)) : now
         current.firedCount = (current.firedCount ?? 0) + 1
         current.lastDeliveredMode = verdict.mode
         log(`响了一次（${shortId(sessionId)}，${verdict.mode}，今天 ${mine.used + 1}/${budget}）`)
@@ -1075,7 +1083,7 @@ export function apply(ctx, rawConfig = {}) {
           label: current.label || '',
         })
         if (current.mode === 'once') delete state.alarms[sessionId]
-        else recompute(current, now)
+        else recompute(current, current.lastFiredAt)
         changed = true
       }
 

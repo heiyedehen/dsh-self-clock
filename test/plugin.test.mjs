@@ -165,6 +165,48 @@ test('到点真的投一条 notice（不是用户消息），然后一次性闹�
   assert.equal(state.usage.bySession['session-heartbeat-test'], 1)
 })
 
+test('别的到点的事把 tick 提前叫醒时，同一格只响一次（不重复响）', async () => {
+  const t0 = Date.now()
+  const slot = t0 + 600 // 心报警的格子：600ms 之后（毫秒除不尽的相位，避免巧合对齐）
+  const step = 30 * 60000
+  const base = slot - step
+  writeState({
+    version: 1,
+    alarms: {
+      'session-heartbeat-test': {
+        sessionId: 'session-heartbeat-test',
+        mode: 'interval',
+        everyMinutes: 30,
+        label: '提前叫醒测试',
+        nextAt: slot,
+        createdAt: base,
+        baseAt: base,
+        lastFiredAt: base,
+        quietShifted: false,
+      },
+    },
+    usage: { date: '', bySession: {} },
+  })
+  // 一个 150ms 后到点的意图：它让 tick 在报警格之前 ~450ms 醒来（在 1 秒容差内，会被当成「到点」）
+  writeFileSync(join(home, 'intents.json'), JSON.stringify({
+    version: 1,
+    intents: [{ id: 'intent-early-wake', sessionId: 'session-heartbeat-test', at: new Date(t0 + 150).toISOString(), note: '测试提前叫醒', status: 'pending' }],
+    usage: { date: '', count: 0 },
+  }))
+  writeSessionLog('session-heartbeat-test')
+  const { ctx, delivered } = makeCtx()
+  start(ctx, { quietStart: '', quietEnd: '', dailyBudget: 24 })
+  await sleep(1500)
+  rmSync(join(home, 'intents.json'), { force: true })
+
+  const beats = delivered.filter((m) => String(m.content?.[0]?.text ?? '').startsWith('到点了'))
+  assert.equal(beats.length, 1, '同一格应当只响一次，实际 ' + beats.length)
+  const state = readState()
+  const alarm = state.alarms['session-heartbeat-test']
+  assert.ok(alarm.nextAt >= slot + step - 1000, `nextAt 要挪到下一格，不能停在 ${slot} 上，实际 ${alarm.nextAt}`)
+  assert.equal(state.usage.bySession['session-heartbeat-test'], 1)
+})
+
 test('预算用完就不再响，闹钟还在', async () => {
   const now = Date.now()
   const today = new Date(now)
